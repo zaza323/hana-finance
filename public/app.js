@@ -1,9 +1,6 @@
 'use strict';
 (() => {
   const CFG = window.APP_CONFIG;
-  const sb = window.supabase.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_KEY, {
-    auth: { persistSession: true, autoRefreshToken: true },
-  });
 
   // ---------- أدوات ----------
   const $ = (s, el = document) => el.querySelector(s);
@@ -32,16 +29,24 @@
     clearTimeout(toastT); toastT = setTimeout(() => (t.className = ''), 2800);
   }
   function errMsg(e) {
-    const m = e?.message || String(e);
-    if (/Invalid login/i.test(m)) return 'كلمة المرور غير صحيحة';
-    if (/JWT|token/i.test(m)) return 'انتهت الجلسة، يرجى تسجيل الدخول مجدداً';
-    return m;
+    if (e instanceof TypeError) return 'تعذّر الاتصال بالخادم، تحقق من الإنترنت';
+    return e?.message || String(e);
   }
-  async function rpc(fn, args) {
-    const { data, error } = await sb.rpc(fn, args);
-    if (error) throw error;
-    return data;
+  // كل الطلبات تذهب لخادم الموقع نفسه (Cloudflare Worker)؛ الجلسة في كوكي آمن HttpOnly
+  async function api(path, body) {
+    const r = await fetch('/api/' + path, {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const err = new Error(j.error || 'حدث خطأ (' + r.status + ')');
+      err.status = r.status;
+      throw err;
+    }
+    return j;
   }
+  const rpc = async (fn, args) => (await api('rpc/' + fn.replace(/^fin_/, ''), args)).data;
 
   // ---------- الحالة ----------
   const state = { me: null, summary: [], monthly: [], timeline: [], mine: [], editing: null, kind: 'income', tlFilter: 'all' };
@@ -57,10 +62,7 @@
     const btn = e.submitter || $('#login-form button');
     btn.disabled = true; $('#login-error').textContent = '';
     try {
-      const { error } = await sb.auth.signInWithPassword({
-        email: `${sel.value}@${CFG.EMAIL_DOMAIN}`, password: $('#login-pass').value,
-      });
-      if (error) throw error;
+      await api('login', { username: sel.value, password: $('#login-pass').value });
       try { localStorage.setItem('fin_last_user', sel.value); } catch (_) {}
       $('#login-pass').value = '';
       await boot();
@@ -69,7 +71,7 @@
     } finally { btn.disabled = false; }
   });
 
-  $('#btn-logout').onclick = async () => { await sb.auth.signOut(); state.me = null; showLogin(); };
+  $('#btn-logout').onclick = async () => { try { await api('logout'); } catch (_) {} state.me = null; showLogin(); };
   $('#btn-refresh').onclick = () => loadAll().then(() => toast('تم التحديث'));
   $('#btn-pass').onclick = changePassword;
 
@@ -79,14 +81,11 @@
   }
 
   async function boot() {
-    const { data: { session } } = await sb.auth.getSession();
-    if (!session) return showLogin();
     try {
       state.me = await rpc('fin_me');
-    } catch (e) { await sb.auth.signOut(); return showLogin(); }
-    if (!state.me) {
-      await sb.auth.signOut();
-      showLogin(); $('#login-error').textContent = 'هذا الحساب غير مرتبط بالنظام';
+    } catch (e) {
+      state.me = null; showLogin();
+      if (e.status !== 401) $('#login-error').textContent = errMsg(e);
       return;
     }
     $('#login-view').hidden = true; $('#app-view').hidden = false;
@@ -108,7 +107,7 @@
       render();
     } catch (e) {
       toast(errMsg(e), true);
-      if (/JWT|token|غير مصرح/i.test(e?.message || '')) { await sb.auth.signOut(); showLogin(); }
+      if (e.status === 401) { state.me = null; showLogin(); }
     }
   }
 
@@ -493,6 +492,7 @@
   function changePassword() {
     const d = $('#dlg');
     $('#dlg-body').innerHTML = `<h2>تغيير كلمة المرور</h2>
+      <label>كلمة المرور الحالية<input id="np0" type="password" autocomplete="current-password"></label>
       <label>كلمة المرور الجديدة<input id="np1" type="password" minlength="8" autocomplete="new-password"></label>
       <label>تأكيد كلمة المرور<input id="np2" type="password" minlength="8" autocomplete="new-password"></label>
       <p class="error" id="np-err"></p>
@@ -502,12 +502,11 @@
       const a = $('#np1').value, b = $('#np2').value;
       if (a.length < 8) return ($('#np-err').textContent = 'يجب أن تكون 8 أحرف على الأقل');
       if (a !== b) return ($('#np-err').textContent = 'كلمتا المرور غير متطابقتين');
-      const { error } = await sb.auth.updateUser({ password: a });
-      if (error) return ($('#np-err').textContent = errMsg(error));
+      try { await api('password', { current: $('#np0').value, next: a }); }
+      catch (err) { return ($('#np-err').textContent = errMsg(err)); }
       d.close(); toast('تم تغيير كلمة المرور');
     };
   }
 
-  sb.auth.onAuthStateChange((ev) => { if (ev === 'SIGNED_OUT') { state.me = null; showLogin(); } });
   boot();
 })();

@@ -1,0 +1,19 @@
+name = "hana-finance"
+main = "src/worker.js"
+compatibility_date = "2025-09-01"
+account_id = "8af08373552731ce3200d6a8d0df23ee"
+workers_dev = true
+
+# الواجهة (HTML/CSS/JS) تُخدَّم من نفس الـ Worker
+[assets]
+directory = "./public"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "hana-finance-db"
+database_id = "81a33a6e-92f9-47de-9524-2ce7ff620cfd"
+
+[observability]
+enabled = true
