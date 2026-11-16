@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>إدارة التمويل والأرباح</title>
+  <meta name="robots" content="noindex, nofollow">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- شاشة الدخول -->
+  <section id="login-view" class="login-wrap" hidden>
+    <form id="login-form" class="login-card" autocomplete="on">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">٪</div>
+        <div>
+          <h1>نظام التمويل والأرباح</h1>
+          <p class="muted">تسجيل الدخول إلى حسابك</p>
+        </div>
+      </div>
+      <label>المستخدم
+        <select id="login-user" required></select>
+      </label>
+      <label>كلمة المرور
+        <input id="login-pass" type="password" autocomplete="current-password" required>
+      </label>
+      <button class="btn primary block" type="submit">دخول</button>
+      <p id="login-error" class="error" role="alert"></p>
+    </form>
+  </section>
+
+  <!-- التطبيق -->
+  <div id="app-view" hidden>
+    <header class="topbar">
+      <div class="brand small">
+        <div class="brand-mark" aria-hidden="true">٪</div>
+        <div>
+          <strong id="who-name"></strong>
+          <span id="who-role" class="badge"></span>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button class="btn ghost" id="btn-refresh" title="تحديث">تحديث</button>
+        <button class="btn ghost" id="btn-pass">كلمة المرور</button>
+        <button class="btn ghost" id="btn-logout">خروج</button>
+      </div>
+    </header>
+    <main id="main" class="container"></main>
+  </div>
+
+  <!-- نافذة تعديل/حوار -->
+  <dialog id="dlg"><form method="dialog" id="dlg-body"></form></dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.js"></script>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
