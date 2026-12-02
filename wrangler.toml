@@ -4,11 +4,9 @@ compatibility_date = "2025-09-01"
 account_id = "8af08373552731ce3200d6a8d0df23ee"
 workers_dev = true
 
-# الواجهة (HTML/CSS/JS) تُخدَّم من نفس الـ Worker
-[assets]
-directory = "./public"
-binding = "ASSETS"
-not_found_handling = "single-page-application"
+# الواجهة (public/) تُضمَّن داخل الـ Worker قبل كل نشر
+[build]
+command = "node scripts/build-static.mjs"
 
 [[d1_databases]]
 binding = "DB"

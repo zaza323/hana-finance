@@ -100,7 +100,7 @@
     try {
       const isPartner = state.me.role === 'partner';
       const [summary, monthly, timeline, mine] = await Promise.all([
-        rpc('fin_summary'), rpc('fin_monthly'), rpc('fin_timeline'),
+        rpc('fin_summary'), rpc('fin_monthly'), isPartner ? rpc('fin_timeline') : Promise.resolve([]),
         isPartner ? rpc('fin_my_transactions') : Promise.resolve([]),
       ]);
       Object.assign(state, { summary: summary || [], monthly: monthly || [], timeline: timeline || [], mine: mine || [] });
@@ -137,38 +137,42 @@
     return `<span class="pill warn">لم يُدفع بعد لهذا الشهر</span>`;
   }
 
-  // ===== لوحة هناء (أرقام مجمّعة فقط، بدون أسماء) =====
+  // ===== لوحة هناء: حصتها والتحويلات فقط (لا إيرادات ولا مصروفات ولا أسماء) =====
   function hanaView() {
     const t = state.summary[0] || {};
     const cur = state.monthly.find((m) => m.period === curMonth());
-    const lastPay = t.last_payment_amount != null
-      ? `${money(t.last_payment_amount)}<span class="muted" style="font-weight:400;font-size:12px;display:block;text-align:end">${fDateTime(t.last_payment_at)} · عن شهر ${fMonth(t.last_payment_period)}</span>`
-      : '<span class="muted">لا يوجد</span>';
+    const body = state.monthly.map((m) => `
+      <tr>
+        <td data-h="الشهر">${fMonth(m.period)}</td>
+        <td data-h="الحصة">${money(m.share)}</td>
+        <td data-h="التحويل" class="full">${m.paid_amount != null
+          ? `<span class="pill good">✓ ${money(m.paid_amount)}</span> <span class="muted" style="font-size:12px">${fDate(m.paid_at)}</span>`
+          : '<span class="muted">لم يُسجَّل</span>'}</td>
+      </tr>`).join('');
     return `
-      <div class="section-title"><h1>لوحة التحكم</h1><p class="muted">النتائج المالية الإجمالية — تُحدَّث تلقائياً</p></div>
+      <div class="section-title"><h1>لوحة التحكم</h1><p class="muted">مستحقاتي والتحويلات — تُحدَّث تلقائياً</p></div>
       <div class="kpis">
-        ${kpi('إجمالي الإيرادات', money(t.total_income), '', '', 'in')}
-        ${kpi('إجمالي المصروفات', money(t.total_expense), '', '', 'out')}
-        ${kpi('صافي الأرباح', signed(t.net_profit))}
-        ${kpi(`مستحقاتي (${pct(rate())})`, money(t.hana_share), `${pct(rate())} من صافي الأرباح`, 'accent')}
+        ${kpi(`إجمالي حصتي (${pct(rate())})`, money(t.hana_share), '', 'accent')}
+        ${kpi('إجمالي ما تم تحويله لي', money(t.total_paid))}
+        ${kpi('المتبقي المستحق لي', `<span class="${Number(t.outstanding) > 0 ? 'neg' : ''}">${money(t.outstanding)}</span>`)}
+        ${kpi('آخر تحويل', t.last_payment_amount != null ? money(t.last_payment_amount) : '—',
+          t.last_payment_at ? `${fDateTime(t.last_payment_at)} · عن شهر ${fMonth(t.last_payment_period)}` : 'لا يوجد تحويل بعد')}
       </div>
-      <div class="card partner-card">
+      <div class="card">
         <div class="card-head">
-          <h2>المستحقات والتحويلات</h2>
+          <h2>حصتي الشهرية والتحويلات</h2>
           ${cur && cur.paid_amount != null
             ? `<span class="pill good">✓ وصل تحويل عن شهر ${fMonth(curMonth())}</span>`
             : Number(t.outstanding) > 0 ? '<span class="pill warn">بانتظار تحويل هذا الشهر</span>' : '<span class="pill good">لا مستحقات</span>'}
         </div>
-        <div class="rows">
-          <div class="row hl"><span class="l">إجمالي مستحقاتي</span><span class="r">${money(t.hana_share)}</span></div>
-          <div class="row"><span class="l">إجمالي ما تم تحويله لي</span><span class="r">${money(t.total_paid)}</span></div>
-          <div class="row"><span class="l">المتبقي المستحق لي</span><span class="r ${Number(t.outstanding) > 0 ? 'neg' : 'pos'}">${money(t.outstanding)}</span></div>
-          <div class="row"><span class="l">آخر تحويل</span><span class="r">${lastPay}</span></div>
+        <div class="table-wrap">
+          <table class="stack">
+            <thead><tr><th>الشهر</th><th>حصتي (${pct(rate())})</th><th>التحويل</th></tr></thead>
+            <tbody>${body || '<tr><td colspan="3" class="empty">لا توجد بيانات بعد</td></tr>'}</tbody>
+          </table>
         </div>
+        <p class="note" style="margin-top:10px">الحصة الشهرية للاسترشاد؛ المستحق النهائي يُحسب من إجمالي الأرباح.</p>
       </div>
-      ${chartCard('الإيرادات والمصروفات الشهرية')}
-      ${monthlyCard(true)}
-      ${timelineCard(true)}
     `;
   }
 

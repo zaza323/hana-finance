@@ -1,6 +1,8 @@
 // خادم نظام التمويل — Cloudflare Worker + D1
 // كل الصلاحيات وإخفاء التفاصيل تُطبَّق هنا على الخادم؛ المتصفح لا يصل لقاعدة البيانات مباشرة.
 
+import STATIC from './static-files.js';
+
 const SESSION_DAYS = 30;
 const PBKDF2_ITER = 100000;
 const MAX_FAILS = 8;
@@ -85,15 +87,14 @@ function shareCents(netCents, s) {
   return Math.round(base * s.share_rate);
 }
 // «العميل 1»، «العميل 2»... لكل شريك حسب أول ظهور للعميل
-// global=true: ترقيم واحد لكل العملاء عبر الشريكين (لعرض هناء بدون أسماء الشركاء)
-function buildLabels(txs, global = false) {
+function buildLabels(txs) {
   const first = new Map();
   for (const t of txs) {
     if (t.kind !== 'income' || !t.party_name) continue;
     const k = t.owner_id + '\u0000' + t.party_name.trim().toLowerCase();
     const prev = first.get(k);
     const key = t.tx_date + t.created_at;
-    if (!prev || key < prev.key) first.set(k, { owner: global ? '*' : t.owner_id, key, name: k });
+    if (!prev || key < prev.key) first.set(k, { owner: t.owner_id, key, name: k });
   }
   const num = new Map();
   const byOwner = {};
@@ -160,15 +161,12 @@ const API = {
       };
     });
     if (me.role !== 'investor') return rows;
-    // هناء: أرقام مجمّعة فقط، بدون أسماء أو تفصيل لكل شريك
+    // هناء: حصتها والتحويلات فقط — بدون إيرادات أو مصروفات أو أرباح أو أسماء
     const sum = (f) => Math.round(rows.reduce((a, r) => a + r[f] * 100, 0)) / 100;
     const last = lastPaymentAggregate(pays);
     return [{
-      user_id: null, display_name: null,
-      total_income: sum('total_income'), total_expense: sum('total_expense'), net_profit: sum('net_profit'),
-      hana_share: sum('hana_share'), remaining: sum('remaining'), total_paid: sum('total_paid'), outstanding: sum('outstanding'),
+      hana_share: sum('hana_share'), total_paid: sum('total_paid'), outstanding: sum('outstanding'),
       last_payment_amount: last.amount, last_payment_at: last.at, last_payment_period: last.period,
-      tx_count: rows.reduce((a, r) => a + r.tx_count, 0),
     }];
   },
 
@@ -195,8 +193,7 @@ const API = {
         per.set(r.period, a);
       }
       return [...per.values()].sort((a, b) => (a.period < b.period ? 1 : -1)).map((a) => ({
-        user_id: null, display_name: null, period: a.period,
-        income: fromCents(a.inc), expense: fromCents(a.exp), net: fromCents(a.inc - a.exp), share: fromCents(a.share),
+        period: a.period, share: fromCents(a.share),
         paid_amount: a.paid == null ? null : fromCents(a.paid), paid_at: a.at,
       }));
     }
@@ -217,14 +214,8 @@ const API = {
   // التواريخ والقيم فقط للجميع؛ الاسم الحقيقي يظهر لصاحب العملية وحده
   async timeline(env, me) {
     const { users, txs } = await loadAll(env);
-    if (me.role === 'investor') {
-      // بدون صاحب العملية؛ ترقيم العملاء موحّد عبر الجميع
-      const labels = buildLabels(txs, true);
-      return [...txs].sort(sortTx).map((t) => ({
-        id: t.id, owner_id: null, owner_name: null, kind: t.kind,
-        amount: fromCents(t.amount_cents), tx_date: t.tx_date, label: labels.get(t.id), is_mine: false,
-      }));
-    }
+    // هناء لا ترى العمليات (إيرادات/مصروفات) إطلاقاً
+    if (me.role === 'investor') throw deny('غير متاح لهذا الحساب');
     const labels = buildLabels(txs);
     const names = Object.fromEntries(users.map((u) => [u.id, u.display_name]));
     return [...txs].sort(sortTx).map((t) => ({
@@ -363,11 +354,23 @@ async function changePassword(req, env, me) {
   return json({ ok: true });
 }
 
+// ---------- ملفات الواجهة ----------
+function serveStatic(req, url) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return new Response('Method not allowed', { status: 405 });
+  const f = STATIC[url.pathname === '/' ? '/index.html' : url.pathname] || STATIC['/index.html'];
+  const headers = {
+    'Content-Type': f.type, ETag: f.etag, 'Cache-Control': 'no-cache',
+    'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
+  };
+  if (req.headers.get('If-None-Match') === f.etag) return new Response(null, { status: 304, headers });
+  return new Response(req.method === 'HEAD' ? null : f.body, { headers });
+}
+
 // ---------- الموجّه ----------
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(req);
+    if (!url.pathname.startsWith('/api/')) return serveStatic(req, url);
     try {
       if (req.method !== 'POST') throw new HttpError(405, 'Method not allowed');
       // حماية CSRF: طلبات JSON فقط ومن نفس الموقع

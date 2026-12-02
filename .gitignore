@@ -3,3 +3,4 @@ node_modules/
 .dev.vars
 *.zip
 .DS_Store
+src/static-files.js
