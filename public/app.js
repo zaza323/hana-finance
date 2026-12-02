@@ -49,7 +49,19 @@
   const rpc = async (fn, args) => (await api('rpc/' + fn.replace(/^fin_/, ''), args)).data;
 
   // ---------- الحالة ----------
-  const state = { me: null, summary: [], monthly: [], timeline: [], mine: [], editing: null, kind: 'income', tlFilter: 'all' };
+  const state = { me: null, summary: [], monthly: [], timeline: [], mine: [], payments: [], editing: null, kind: 'income', tlFilter: 'all', draft: {}, payDraft: '' };
+  // مسودة النموذج تُحفظ أثناء الكتابة حتى لا تضيع عند التحديث التلقائي أو إعادة فتح الصفحة
+  const DRAFT_KEY = () => 'fin_draft_' + (state.me?.user_id || '');
+  function saveDraft() {
+    try { localStorage.setItem(DRAFT_KEY(), JSON.stringify({ draft: state.draft, kind: state.kind, payDraft: state.payDraft, editing: state.editing })); } catch (_) {}
+  }
+  function loadDraft() {
+    try {
+      const d = JSON.parse(localStorage.getItem(DRAFT_KEY()) || 'null');
+      if (d) { state.draft = d.draft || {}; state.kind = d.kind || 'income'; state.payDraft = d.payDraft || ''; state.editing = d.editing || null; }
+    } catch (_) {}
+  }
+  function clearDraft() { state.draft = {}; state.editing = null; saveDraft(); }
   let chart = null;
 
   // ---------- الدخول ----------
@@ -71,7 +83,11 @@
     } finally { btn.disabled = false; }
   });
 
-  $('#btn-logout').onclick = async () => { try { await api('logout'); } catch (_) {} state.me = null; showLogin(); };
+  $('#btn-logout').onclick = async () => {
+    try { await api('logout'); } catch (_) {}
+    try { localStorage.removeItem(DRAFT_KEY()); } catch (_) {}
+    state.me = null; state.draft = {}; state.editing = null; state.payDraft = ''; showLogin();
+  };
   $('#btn-refresh').onclick = () => loadAll().then(() => toast('تم التحديث'));
   $('#btn-pass').onclick = changePassword;
 
@@ -88,6 +104,7 @@
       if (e.status !== 401) $('#login-error').textContent = errMsg(e);
       return;
     }
+    loadDraft();
     $('#login-view').hidden = true; $('#app-view').hidden = false;
     $('#who-name').textContent = state.me.display_name;
     $('#who-role').textContent = state.me.role === 'investor' ? 'اطلاع فقط' : 'شريك';
@@ -99,11 +116,13 @@
     if (!state.me) return;
     try {
       const isPartner = state.me.role === 'partner';
-      const [summary, monthly, timeline, mine] = await Promise.all([
+      const [summary, monthly, timeline, mine, payments] = await Promise.all([
         rpc('fin_summary'), rpc('fin_monthly'), isPartner ? rpc('fin_timeline') : Promise.resolve([]),
-        isPartner ? rpc('fin_my_transactions') : Promise.resolve([]),
+        isPartner ? rpc('fin_my_transactions') : Promise.resolve([]), rpc('fin_payments'),
       ]);
-      Object.assign(state, { summary: summary || [], monthly: monthly || [], timeline: timeline || [], mine: mine || [] });
+      Object.assign(state, { summary: summary || [], monthly: monthly || [], timeline: timeline || [], mine: mine || [], payments: payments || [] });
+      // لا نعيد رسم الصفحة والمستخدم يكتب داخل حقل — نؤجل التحديث حتى يخرج منه
+      if (isTyping()) { pendingRender = true; return; }
       render();
     } catch (e) {
       toast(errMsg(e), true);
@@ -112,8 +131,16 @@
   }
 
   // تحديث تلقائي عند العودة للصفحة وكل دقيقة
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) loadAll(); });
-  setInterval(() => { if (!document.hidden && !document.querySelector('dialog[open]') && !state.editing) loadAll(); }, 60000);
+  let pendingRender = false;
+  const isTyping = () => {
+    const a = document.activeElement;
+    return !!a && a.closest && a.closest('#main') && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName);
+  };
+  document.addEventListener('focusout', () => setTimeout(() => {
+    if (pendingRender && !isTyping() && !document.querySelector('dialog[open]')) { pendingRender = false; render(); }
+  }, 150));
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && !isTyping()) loadAll(); });
+  setInterval(() => { if (!document.hidden && !document.querySelector('dialog[open]') && !isTyping()) loadAll(); }, 60000);
 
   // ---------- العرض ----------
   function render() {
@@ -130,48 +157,59 @@
     return `<div class="kpi ${cls}"><div class="k">${dot ? `<span class="dot ${dot}"></span>` : ''}${k}</div><div class="v">${v}</div>${s ? `<div class="s">${s}</div>` : ''}</div>`;
   }
 
+  // الرصيد: موجب = متبقٍ لهناء، سالب = دفعات زائدة (مقدّمة)، صفر = مسدَّد
   function payStatusPill(p) {
-    const cur = state.monthly.find((m) => m.user_id === p.user_id && m.period === curMonth());
-    if (cur && cur.paid_amount != null) return `<span class="pill good">✓ دُفع لشهر ${fMonth(curMonth())}</span>`;
-    if (Number(p.outstanding) <= 0) return `<span class="pill good">لا مستحقات</span>`;
-    return `<span class="pill warn">لم يُدفع بعد لهذا الشهر</span>`;
+    const o = Number(p.outstanding) || 0;
+    if (o > 0) return `<span class="pill warn">متبقٍ ${money(o)}</span>`;
+    if (o < 0) return `<span class="pill good">دفعات زائدة ${money(-o)}</span>`;
+    return `<span class="pill good">✓ مسدَّد بالكامل</span>`;
+  }
+  function balanceRow(o, hana) {
+    o = Number(o) || 0;
+    if (o < 0) return `<div class="row"><span class="l">${hana ? 'دفعات زائدة (مقدّمة لي)' : 'دفعات زائدة (رصيد لك)'}</span><span class="r pos">${money(-o)}</span></div>`;
+    return `<div class="row"><span class="l">${hana ? 'المتبقي المستحق لي' : 'المتبقي المستحق لهناء'}</span><span class="r ${o > 0 ? 'neg' : 'pos'}">${money(o)}</span></div>`;
+  }
+  function paymentsList(canDelete) {
+    if (!state.payments.length) return '<p class="muted" style="margin:0">لا توجد دفعات بعد</p>';
+    return `<div class="rows">${state.payments.map((p) => `
+      <div class="row"><span class="l">${fDateTime(p.paid_at)}</span>
+        <span class="r">${money(p.amount)}${canDelete ? ` <button class="btn sm danger" type="button" data-delpay="${esc(p.id)}" style="margin-inline-start:8px">حذف</button>` : ''}</span></div>`).join('')}</div>`;
   }
 
-  // ===== لوحة هناء: حصتها والتحويلات فقط (لا إيرادات ولا مصروفات ولا أسماء) =====
+  // ===== لوحة هناء: حصتها والدفعات فقط (لا إيرادات ولا مصروفات ولا أسماء) =====
   function hanaView() {
     const t = state.summary[0] || {};
-    const cur = state.monthly.find((m) => m.period === curMonth());
+    const o = Number(t.outstanding) || 0;
     const body = state.monthly.map((m) => `
       <tr>
         <td data-h="الشهر">${fMonth(m.period)}</td>
         <td data-h="الحصة">${money(m.share)}</td>
-        <td data-h="التحويل" class="full">${m.paid_amount != null
-          ? `<span class="pill good">✓ ${money(m.paid_amount)}</span> <span class="muted" style="font-size:12px">${fDate(m.paid_at)}</span>`
-          : '<span class="muted">لم يُسجَّل</span>'}</td>
+        <td data-h="الدفعات" class="full">${m.paid_amount != null ? `<span class="pill good">${money(m.paid_amount)}</span>` : '<span class="muted">—</span>'}</td>
       </tr>`).join('');
     return `
-      <div class="section-title"><h1>لوحة التحكم</h1><p class="muted">مستحقاتي والتحويلات — تُحدَّث تلقائياً</p></div>
+      <div class="section-title"><h1>لوحة التحكم</h1><p class="muted">مستحقاتي والدفعات — تُحدَّث تلقائياً</p></div>
       <div class="kpis">
         ${kpi(`إجمالي حصتي (${pct(rate())})`, money(t.hana_share), '', 'accent')}
-        ${kpi('إجمالي ما تم تحويله لي', money(t.total_paid))}
-        ${kpi('المتبقي المستحق لي', `<span class="${Number(t.outstanding) > 0 ? 'neg' : ''}">${money(t.outstanding)}</span>`)}
-        ${kpi('آخر تحويل', t.last_payment_amount != null ? money(t.last_payment_amount) : '—',
-          t.last_payment_at ? `${fDateTime(t.last_payment_at)} · عن شهر ${fMonth(t.last_payment_period)}` : 'لا يوجد تحويل بعد')}
+        ${kpi('إجمالي ما وصلني', money(t.total_paid))}
+        ${o < 0 ? kpi('دفعات زائدة (مقدّمة لي)', `<span class="pos">${money(-o)}</span>`)
+                : kpi('المتبقي المستحق لي', `<span class="${o > 0 ? 'neg' : 'pos'}">${money(o)}</span>`)}
+        ${kpi('آخر دفعة', t.last_payment_amount != null ? money(t.last_payment_amount) : '—', t.last_payment_at ? fDateTime(t.last_payment_at) : 'لا توجد دفعات بعد')}
       </div>
-      <div class="card">
-        <div class="card-head">
-          <h2>حصتي الشهرية والتحويلات</h2>
-          ${cur && cur.paid_amount != null
-            ? `<span class="pill good">✓ وصل تحويل عن شهر ${fMonth(curMonth())}</span>`
-            : Number(t.outstanding) > 0 ? '<span class="pill warn">بانتظار تحويل هذا الشهر</span>' : '<span class="pill good">لا مستحقات</span>'}
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><h2>سجل الدفعات</h2>${payStatusPill(t)}</div>
+          ${paymentsList(false)}
         </div>
-        <div class="table-wrap">
-          <table class="stack">
-            <thead><tr><th>الشهر</th><th>حصتي (${pct(rate())})</th><th>التحويل</th></tr></thead>
-            <tbody>${body || '<tr><td colspan="3" class="empty">لا توجد بيانات بعد</td></tr>'}</tbody>
-          </table>
+        <div class="card">
+          <div class="card-head"><h2>حصتي الشهرية</h2></div>
+          <div class="table-wrap">
+            <table class="stack">
+              <thead><tr><th>الشهر</th><th>حصتي (${pct(rate())})</th><th>الدفعات خلال الشهر</th></tr></thead>
+              <tbody>${body || '<tr><td colspan="3" class="empty">لا توجد بيانات بعد</td></tr>'}</tbody>
+            </table>
+          </div>
+          <p class="note" style="margin-top:10px">الحصة الشهرية للاسترشاد؛ المستحق النهائي يُحسب من إجمالي الأرباح.</p>
         </div>
-        <p class="note" style="margin-top:10px">الحصة الشهرية للاسترشاد؛ المستحق النهائي يُحسب من إجمالي الأرباح.</p>
       </div>
     `;
   }
@@ -204,6 +242,7 @@
   function formCard() {
     const e = state.editing;
     const k = e ? e.kind : state.kind;
+    const d = state.draft;
     return `
       <form class="card" id="tx-form" novalidate>
         <div class="card-head">
@@ -214,11 +253,11 @@
           </div>
         </div>
         <div class="form-grid">
-          <label>القيمة<input name="amount" type="number" inputmode="decimal" min="0.01" step="0.01" required value="${e ? esc(e.amount) : ''}"></label>
-          <label>التاريخ<input name="tx_date" type="date" required value="${esc(e ? e.tx_date : todayStr())}"></label>
-          <label class="wide"><span id="party-lbl">${k === 'income' ? 'اسم العميل' : 'اسم المصروف / الجهة المستفيدة'}</span><input name="party" maxlength="200" value="${e ? esc(e.party_name) : ''}"></label>
-          <label class="wide">الوصف<input name="description" maxlength="500" value="${e ? esc(e.description) : ''}"></label>
-          <label class="wide">ملاحظات<textarea name="notes" maxlength="2000">${e ? esc(e.notes) : ''}</textarea></label>
+          <label>القيمة<input name="amount" type="number" inputmode="decimal" min="0.01" step="0.01" required value="${esc(e ? e.amount : d.amount ?? '')}"></label>
+          <label>التاريخ<input name="tx_date" type="date" required value="${esc(e ? e.tx_date : d.tx_date || todayStr())}"></label>
+          <label class="wide"><span id="party-lbl">${k === 'income' ? 'اسم العميل' : 'اسم المصروف / الجهة المستفيدة'}</span><input name="party" maxlength="200" value="${esc(e ? e.party_name : d.party ?? '')}"></label>
+          <label class="wide">الوصف<input name="description" maxlength="500" value="${esc(e ? e.description : d.description ?? '')}"></label>
+          <label class="wide">ملاحظات<textarea name="notes" maxlength="2000">${esc(e ? e.notes : d.notes ?? '')}</textarea></label>
         </div>
         <p class="note">🔒 الاسم والوصف والملاحظات تظهر لك فقط. الآخرون يرون القيمة والتاريخ فقط${k === 'income' ? ' مع اسم مجهول مثل «العميل 1»' : ''}.</p>
         <div class="form-actions">
@@ -229,28 +268,22 @@
   }
 
   function payCard(me) {
-    const cm = curMonth();
-    const cur = state.monthly.find((m) => m.user_id === state.me.user_id && m.period === cm);
-    const paid = cur && cur.paid_amount != null;
-    const suggested = Math.max(Number(me.outstanding || 0), 0);
+    const o = Number(me.outstanding) || 0;
     return `
       <div class="card pay-box">
-        <div class="card-head" style="margin:0"><h2>التحويل لهناء المنجد</h2>${payStatusPill(me)}</div>
+        <div class="card-head" style="margin:0"><h2>الدفع لهناء المنجد</h2>${payStatusPill(me)}</div>
         <div class="rows">
           <div class="row"><span class="l">${shareLbl()} الإجمالية</span><span class="r">${money(me.hana_share)}</span></div>
-          <div class="row"><span class="l">إجمالي ما حوّلته</span><span class="r">${money(me.total_paid)}</span></div>
-          <div class="row"><span class="l">المتبقي المستحق</span><span class="r ${Number(me.outstanding) > 0 ? 'neg' : 'pos'}">${money(me.outstanding)}</span></div>
-          <div class="row"><span class="l">آخر تحويل</span><span class="r">${me.last_payment_amount != null ? `${money(me.last_payment_amount)} <span class="muted" style="font-weight:400;font-size:12px">· ${fDate(me.last_payment_at)}</span>` : '<span class="muted">لا يوجد</span>'}</span></div>
+          <div class="row"><span class="l">إجمالي ما دفعته</span><span class="r">${money(me.total_paid)}</span></div>
+          ${balanceRow(o, false)}
+          <div class="row"><span class="l">آخر دفعة</span><span class="r">${me.last_payment_amount != null ? `${money(me.last_payment_amount)} <span class="muted" style="font-weight:400;font-size:12px">· ${fDate(me.last_payment_at)}</span>` : '<span class="muted">لا يوجد</span>'}</span></div>
         </div>
-        ${paid ? `
-          <div class="pay-status">
-            <span>تم تسجيل تحويل <strong>${money(cur.paid_amount)}</strong> عن شهر ${fMonth(cm)} بتاريخ ${fDateTime(cur.paid_at)}.</span>
-            <button class="btn sm danger" id="unpay" type="button">إلغاء التسجيل</button>
-          </div>` : `
-          <form class="pay-form" id="pay-form">
-            <label>المبلغ المحوَّل عن شهر ${fMonth(cm)}<input name="amount" type="number" min="0" step="0.01" inputmode="decimal" value="${suggested.toFixed(2)}" required></label>
-            <button class="btn primary" type="submit">✓ تم الدفع لهذا الشهر</button>
-          </form>`}
+        <form class="pay-form" id="pay-form" novalidate>
+          <label>مبلغ الدفعة (أي مبلغ)<input name="amount" type="number" min="0.01" step="0.01" inputmode="decimal" placeholder="${o > 0 ? 'المتبقي: ' + nf.format(o) : 'اكتب المبلغ'}" value="${esc(state.payDraft)}" required></label>
+          <button class="btn primary" type="submit">✓ تسجيل الدفعة</button>
+        </form>
+        <details><summary class="muted" style="cursor:pointer;font-size:14px">سجل دفعاتي (${state.payments.length})</summary>
+          <div style="margin-top:8px">${paymentsList(true)}</div></details>
       </div>`;
   }
 
@@ -305,16 +338,16 @@
         <td data-h="المصروفات">${money(m.expense)}</td>
         <td data-h="الصافي">${signed(m.net)}</td>
         <td data-h="الحصة">${money(m.share)}</td>
-        <td data-h="التحويل" class="full">${m.paid_amount != null
-          ? `<span class="pill good">✓ ${money(m.paid_amount)}</span> <span class="muted" style="font-size:12px">${fDate(m.paid_at)}</span>`
-          : '<span class="muted">لم يُسجَّل</span>'}</td>
+        <td data-h="الدفعات" class="full">${m.paid_amount != null
+          ? `<span class="pill good">${money(m.paid_amount)}</span>`
+          : '<span class="muted">—</span>'}</td>
       </tr>`).join('');
     return `
       <div class="card">
         <div class="card-head"><h2>الملخص الشهري</h2><span class="muted">الحصة الشهرية للاسترشاد؛ المستحق النهائي يُحسب من إجمالي الأرباح</span></div>
         <div class="table-wrap">
           <table class="stack">
-            <thead><tr><th>الشهر</th>${all ? '<th>الطرف</th>' : ''}<th>الإيرادات</th><th>المصروفات</th><th>الصافي</th><th>${shareLbl()}</th><th>التحويل لهناء</th></tr></thead>
+            <thead><tr><th>الشهر</th>${all ? '<th>الطرف</th>' : ''}<th>الإيرادات</th><th>المصروفات</th><th>الصافي</th><th>${shareLbl()}</th><th>الدفعات لهناء خلال الشهر</th></tr></thead>
             <tbody>${body || `<tr><td colspan="${all ? 7 : 6}" class="empty">لا توجد بيانات بعد</td></tr>`}</tbody>
           </table>
         </div>
@@ -397,22 +430,31 @@
       form.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => {
         const k = b.dataset.kind;
         if (state.editing) state.editing.kind = k; else state.kind = k;
+        saveDraft();
         form.querySelectorAll('.seg button').forEach((x) => x.classList.toggle('on', x === b));
         $('#party-lbl').textContent = k === 'income' ? 'اسم العميل' : 'اسم المصروف / الجهة المستفيدة';
       }));
       form.addEventListener('submit', saveTx);
-      $('#cancel-edit')?.addEventListener('click', () => { state.editing = null; render(); });
+      form.addEventListener('input', () => {
+        const v = { amount: form.amount.value, tx_date: form.tx_date.value, party: form.party.value, description: form.description.value, notes: form.notes.value };
+        if (state.editing) Object.assign(state.editing, { amount: v.amount, tx_date: v.tx_date, party_name: v.party, description: v.description, notes: v.notes });
+        else state.draft = v;
+        saveDraft();
+      });
+      $('#cancel-edit')?.addEventListener('click', () => { state.editing = null; saveDraft(); render(); });
     }
     document.querySelectorAll('[data-edit]').forEach((b) => b.addEventListener('click', () => {
       const t = state.mine.find((x) => x.id === b.dataset.edit);
       if (!t) return;
       state.editing = { ...t };
+      saveDraft();
       render();
       $('#tx-form').scrollIntoView({ behavior: 'smooth', block: 'start' });
     }));
     document.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', () => delTx(b.dataset.del)));
-    $('#pay-form')?.addEventListener('submit', markPaid);
-    $('#unpay')?.addEventListener('click', unmarkPaid);
+    $('#pay-form')?.addEventListener('submit', addPayment);
+    $('#pay-form')?.addEventListener('input', (e) => { state.payDraft = e.target.value; saveDraft(); });
+    document.querySelectorAll('[data-delpay]').forEach((b) => b.addEventListener('click', () => deletePayment(b.dataset.delpay)));
     $('#tl-filter')?.addEventListener('change', (e) => { state.tlFilter = e.target.value; render(); });
   }
 
@@ -432,11 +474,12 @@
     try {
       if (state.editing) {
         await rpc('fin_update_transaction', { p_id: state.editing.id, ...args });
-        state.editing = null; toast('تم حفظ التعديل');
+        clearDraft(); toast('تم حفظ التعديل');
       } else {
         await rpc('fin_add_transaction', args);
-        toast(kind === 'income' ? 'تمت إضافة الإيراد' : 'تمت إضافة المصروف');
+        clearDraft(); toast(kind === 'income' ? 'تمت إضافة الإيراد' : 'تمت إضافة المصروف');
       }
+      document.activeElement?.blur?.();
       await loadAll();
     } catch (err) { toast(errMsg(err), true); btn.disabled = false; }
   }
@@ -447,27 +490,29 @@
     if (!ok) return;
     try {
       await rpc('fin_delete_transaction', { p_id: id });
-      if (state.editing?.id === id) state.editing = null;
+      if (state.editing?.id === id) { state.editing = null; saveDraft(); }
       toast('تم الحذف'); await loadAll();
     } catch (err) { toast(errMsg(err), true); }
   }
 
-  async function markPaid(e) {
+  async function addPayment(e) {
     e.preventDefault();
     const amt = Number(e.target.amount.value);
-    if (!(amt >= 0)) return toast('أدخل مبلغاً صحيحاً', true);
-    const ok = await confirmDlg('تأكيد التحويل', `تأكيد تحويل <strong>${money(amt)}</strong> لهناء المنجد عن شهر ${fMonth(curMonth())}؟ ستظهر هذه المعلومة في لوحتها مباشرة.`, 'تأكيد');
+    if (!(amt > 0)) return toast('أدخل مبلغاً أكبر من صفر', true);
+    const ok = await confirmDlg('تأكيد الدفعة', `تسجيل دفعة بقيمة <strong>${money(amt)}</strong> لهناء المنجد؟ ستُخصم من رصيدها المستحق وتظهر في لوحتها مباشرة.`, 'تأكيد');
     if (!ok) return;
     try {
-      await rpc('fin_mark_paid', { p_period: curMonth(), p_amount: amt });
-      toast('تم تسجيل التحويل'); await loadAll();
+      await rpc('fin_add_payment', { p_amount: amt });
+      state.payDraft = ''; saveDraft();
+      toast('تم تسجيل الدفعة'); await loadAll();
     } catch (err) { toast(errMsg(err), true); }
   }
 
-  async function unmarkPaid() {
-    const ok = await confirmDlg('إلغاء التسجيل', `إلغاء تسجيل التحويل لشهر ${fMonth(curMonth())}؟`, 'إلغاء التسجيل');
+  async function deletePayment(id) {
+    const p = state.payments.find((x) => x.id === id);
+    const ok = await confirmDlg('حذف الدفعة', `حذف دفعة بقيمة <strong>${p ? money(p.amount) : ''}</strong> بتاريخ ${p ? fDateTime(p.paid_at) : ''}؟ ستُضاف قيمتها من جديد إلى الرصيد المستحق.`, 'حذف');
     if (!ok) return;
-    try { await rpc('fin_unmark_paid', { p_period: curMonth() }); toast('تم الإلغاء'); await loadAll(); }
+    try { await rpc('fin_delete_payment', { p_id: id }); toast('تم حذف الدفعة'); await loadAll(); }
     catch (err) { toast(errMsg(err), true); }
   }
 

@@ -111,17 +111,13 @@ function buildLabels(txs) {
   }
   return labels;
 }
-// آخر تحويل مجمّع: مجموع ما حُوّل عن آخر شهر دُفع، وتاريخ آخر تحويل
-function lastPaymentAggregate(pays) {
-  if (!pays.length) return { amount: null, at: null, period: null };
+// آخر دفعة (الأحدث)
+function lastPayment(pays) {
+  if (!pays.length) return { amount: null, at: null };
   const latest = pays.reduce((a, p) => (p.paid_at > a.paid_at ? p : a));
-  const same = pays.filter((p) => p.period === latest.period);
-  return {
-    amount: fromCents(same.reduce((a, p) => a + p.amount_cents, 0)),
-    at: same.reduce((a, p) => (p.paid_at > a ? p.paid_at : a), ''),
-    period: latest.period,
-  };
+  return { amount: fromCents(latest.amount_cents), at: latest.paid_at };
 }
+const payMonth = (p) => p.paid_at.slice(0, 7) + '-01';
 async function loadAll(env) {
   const [users, txs, pays, s] = await Promise.all([
     env.DB.prepare('SELECT id, display_name, role, sort_order FROM users ORDER BY sort_order').all(),
@@ -148,25 +144,25 @@ const API = {
       const exp = t.filter((x) => x.kind === 'expense').reduce((a, x) => a + x.amount_cents, 0);
       const net = inc - exp;
       const sh = shareCents(net, s);
-      const ps = pays.filter((p) => p.owner_id === u.id).sort((a, b) => (a.paid_at < b.paid_at ? 1 : -1));
+      const ps = pays.filter((p) => p.owner_id === u.id);
+      const last = lastPayment(ps);
       const paid = ps.reduce((a, p) => a + p.amount_cents, 0);
       return {
         user_id: u.id, display_name: u.display_name,
         total_income: fromCents(inc), total_expense: fromCents(exp), net_profit: fromCents(net),
         hana_share: fromCents(sh), remaining: fromCents(net - sh),
         total_paid: fromCents(paid), outstanding: fromCents(sh - paid),
-        last_payment_amount: ps[0] ? fromCents(ps[0].amount_cents) : null,
-        last_payment_at: ps[0]?.paid_at ?? null, last_payment_period: ps[0]?.period ?? null,
+        last_payment_amount: last.amount, last_payment_at: last.at,
         tx_count: t.length,
       };
     });
     if (me.role !== 'investor') return rows;
     // هناء: حصتها والتحويلات فقط — بدون إيرادات أو مصروفات أو أرباح أو أسماء
     const sum = (f) => Math.round(rows.reduce((a, r) => a + r[f] * 100, 0)) / 100;
-    const last = lastPaymentAggregate(pays);
+    const last = lastPayment(pays);
     return [{
       hana_share: sum('hana_share'), total_paid: sum('total_paid'), outstanding: sum('outstanding'),
-      last_payment_amount: last.amount, last_payment_at: last.at, last_payment_period: last.period,
+      last_payment_amount: last.amount, last_payment_at: last.at,
     }];
   },
 
@@ -179,7 +175,12 @@ const API = {
       return map.get(k);
     };
     for (const t of txs) { const r = get(t.owner_id, monthOf(t.tx_date)); if (t.kind === 'income') r.inc += t.amount_cents; else r.exp += t.amount_cents; }
-    for (const p of pays) get(p.owner_id, p.period);
+    for (const p of pays) get(p.owner_id, payMonth(p));
+    const paidIn = (o, per) => {
+      const ps = pays.filter((x) => x.owner_id === o && payMonth(x) === per);
+      if (!ps.length) return null;
+      return { amount_cents: ps.reduce((a, x) => a + x.amount_cents, 0), paid_at: ps.reduce((a, x) => (x.paid_at > a ? x.paid_at : a), '') };
+    };
     const order = Object.fromEntries(users.map((u) => [u.id, u]));
     if (me.role === 'investor') {
       // تجميع حسب الشهر فقط؛ الحصة = مجموع حصة كل شريك محسوبة على حدة
@@ -188,7 +189,7 @@ const API = {
         if (!order[r.user_id]) continue;
         const a = per.get(r.period) || { period: r.period, inc: 0, exp: 0, share: 0, paid: null, at: null };
         a.inc += r.inc; a.exp += r.exp; a.share += shareCents(r.inc - r.exp, s);
-        const p = pays.find((x) => x.owner_id === r.user_id && x.period === r.period);
+        const p = paidIn(r.user_id, r.period);
         if (p) { a.paid = (a.paid || 0) + p.amount_cents; if (!a.at || p.paid_at > a.at) a.at = p.paid_at; }
         per.set(r.period, a);
       }
@@ -201,7 +202,7 @@ const API = {
       .filter((r) => order[r.user_id])
       .sort((a, b) => (a.period === b.period ? order[a.user_id].sort_order - order[b.user_id].sort_order : a.period < b.period ? 1 : -1))
       .map((r) => {
-        const p = pays.find((x) => x.owner_id === r.user_id && x.period === r.period);
+        const p = paidIn(r.user_id, r.period);
         const net = r.inc - r.exp;
         return {
           user_id: r.user_id, display_name: order[r.user_id].display_name, period: r.period,
@@ -267,32 +268,31 @@ const API = {
     return null;
   },
 
-  // تسجيل التحويل لهناء عن شهر (الافتراضي: كامل المتبقي المستحق)
-  async mark_paid(env, me, a) {
+  // تسجيل دفعة لهناء: أي مبلغ، في أي وقت — يُخصم من رصيدها المستحق (وقد يصبح الرصيد زائداً)
+  async add_payment(env, me, a) {
     requirePartner(me);
-    const period = monthOf(DATE_RE.test(a.p_period || '') ? a.p_period : new Date().toISOString().slice(0, 10));
-    let cents;
-    if (a.p_amount == null || a.p_amount === '') {
-      const { txs, pays, s } = await loadAll(env);
-      const net = txs.filter((t) => t.owner_id === me.id).reduce((x, t) => x + (t.kind === 'income' ? t.amount_cents : -t.amount_cents), 0);
-      const paid = pays.filter((p) => p.owner_id === me.id && p.period !== period).reduce((x, p) => x + p.amount_cents, 0);
-      cents = Math.max(shareCents(net, s) - paid, 0);
-    } else {
-      cents = toCents(a.p_amount);
-      if (!(cents >= 0) || cents > 1e13) throw bad('المبلغ غير صحيح');
-    }
-    await env.DB.prepare(
-      `INSERT INTO payments (owner_id, period, amount_cents, paid_at) VALUES (?, ?, ?, ?)
-       ON CONFLICT (owner_id, period) DO UPDATE SET amount_cents = excluded.amount_cents, paid_at = excluded.paid_at`
-    ).bind(me.id, period, cents, nowIso()).run();
+    const cents = toCents(a.p_amount);
+    if (!(cents > 0) || cents > 1e13) throw bad('أدخل مبلغاً أكبر من صفر');
+    const id = crypto.randomUUID();
+    await env.DB.prepare('INSERT INTO payments (id, owner_id, amount_cents, paid_at) VALUES (?, ?, ?, ?)')
+      .bind(id, me.id, cents, nowIso()).run();
+    return id;
+  },
+
+  async delete_payment(env, me, a) {
+    requirePartner(me);
+    const r = await env.DB.prepare('DELETE FROM payments WHERE id = ? AND owner_id = ?').bind(String(a.p_id), me.id).run();
+    if (!r.meta.changes) throw deny('الدفعة غير موجودة');
     return null;
   },
 
-  async unmark_paid(env, me, a) {
-    requirePartner(me);
-    if (!DATE_RE.test(a.p_period || '')) throw bad('الشهر غير صحيح');
-    await env.DB.prepare('DELETE FROM payments WHERE owner_id = ? AND period = ?').bind(me.id, monthOf(a.p_period)).run();
-    return null;
+  // سجل الدفعات: الشريك يرى دفعاته فقط؛ هناء ترى كل الدفعات بدون أسماء
+  async payments(env, me) {
+    const q = me.role === 'investor'
+      ? env.DB.prepare('SELECT amount_cents, paid_at FROM payments ORDER BY paid_at DESC')
+      : env.DB.prepare('SELECT id, amount_cents, paid_at FROM payments WHERE owner_id = ? ORDER BY paid_at DESC').bind(me.id);
+    const { results } = await q.all();
+    return results.map((p) => ({ id: p.id ?? null, amount: fromCents(p.amount_cents), paid_at: p.paid_at }));
   },
 };
 

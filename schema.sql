@@ -41,10 +41,11 @@ CREATE TABLE IF NOT EXISTS transactions (
 );
 CREATE INDEX IF NOT EXISTS tx_owner_date ON transactions (owner_id, tx_date);
 
+-- دفعات لهناء: أي مبلغ في أي وقت، تُخصم من رصيدها المستحق
 CREATE TABLE IF NOT EXISTS payments (
+  id           TEXT PRIMARY KEY,
   owner_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  period       TEXT NOT NULL,
-  amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
-  paid_at      TEXT NOT NULL,
-  PRIMARY KEY (owner_id, period)
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+  paid_at      TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS payments_owner ON payments (owner_id, paid_at);
