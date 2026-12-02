@@ -309,11 +309,31 @@ function validateTx(a) {
 }
 
 // ---------- الدخول والخروج ----------
+// توحيد الكتابة العربية: أ/إ/آ→ا، ة→ه، ى→ي، حذف الهمزة المنفردة والتشكيل والتطويل والمسافات الزائدة
+function normalizeName(s) {
+  return String(s || '').normalize('NFKC').toLowerCase()
+    .replace(/[\u064B-\u0652\u0670\u0640]/g, '')
+    .replace(/[أإآٱ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي')
+    .replace(/ؤ/g, 'و').replace(/ئ/g, 'ي').replace(/ء/g, '')
+    .replace(/\s+/g, ' ').trim();
+}
+// يقبل الاسم المكتوب بالعربية (الاسم الأول أو الكامل) أو اسم المستخدم الإنجليزي
+async function findUserByName(env, input) {
+  const n = normalizeName(input);
+  if (!n) return null;
+  const { results } = await env.DB.prepare('SELECT * FROM users').all();
+  const matches = results.filter((u) => {
+    const full = normalizeName(u.display_name);
+    return n === normalizeName(u.username) || n === full || n === full.split(' ')[0];
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
 async function login(req, env) {
   const { username, password } = await req.json().catch(() => ({}));
   if (typeof username !== 'string' || typeof password !== 'string') throw bad('بيانات ناقصة');
-  const u = await env.DB.prepare('SELECT * FROM users WHERE username = ?').bind(username).first();
-  const fail = () => new HttpError(401, 'اسم المستخدم أو كلمة المرور غير صحيحة');
+  const u = await findUserByName(env, username);
+  const fail = () => new HttpError(401, 'الاسم أو كلمة المرور غير صحيحة');
   if (!u) { await hashPassword(password, '00'.repeat(16)); throw fail(); }
   if (u.locked_until > Date.now()) throw new HttpError(429, 'تم إيقاف الدخول مؤقتاً بسبب محاولات خاطئة متكررة، حاول بعد ربع ساعة');
   const h = await hashPassword(password, u.pw_salt);

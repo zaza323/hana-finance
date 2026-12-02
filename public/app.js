@@ -54,7 +54,6 @@
 
   // ---------- الدخول ----------
   const sel = $('#login-user');
-  sel.innerHTML = CFG.USERS.map((u) => `<option value="${esc(u.username)}">${esc(u.name)}</option>`).join('');
   try { const last = localStorage.getItem('fin_last_user'); if (last) sel.value = last; } catch (_) {}
 
   $('#login-form').addEventListener('submit', async (e) => {
@@ -62,7 +61,8 @@
     const btn = e.submitter || $('#login-form button');
     btn.disabled = true; $('#login-error').textContent = '';
     try {
-      await api('login', { username: sel.value, password: $('#login-pass').value });
+      if (!sel.value.trim()) throw new Error('اكتب اسمك');
+      await api('login', { username: sel.value.trim(), password: $('#login-pass').value });
       try { localStorage.setItem('fin_last_user', sel.value); } catch (_) {}
       $('#login-pass').value = '';
       await boot();
@@ -77,7 +77,7 @@
 
   function showLogin() {
     $('#app-view').hidden = true; $('#login-view').hidden = false;
-    setTimeout(() => $('#login-pass').focus(), 50);
+    setTimeout(() => (sel.value ? $('#login-pass') : sel).focus(), 50);
   }
 
   async function boot() {
