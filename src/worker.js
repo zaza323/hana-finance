@@ -85,14 +85,15 @@ function shareCents(netCents, s) {
   return Math.round(base * s.share_rate);
 }
 // «العميل 1»، «العميل 2»... لكل شريك حسب أول ظهور للعميل
-function buildLabels(txs) {
+// global=true: ترقيم واحد لكل العملاء عبر الشريكين (لعرض هناء بدون أسماء الشركاء)
+function buildLabels(txs, global = false) {
   const first = new Map();
   for (const t of txs) {
     if (t.kind !== 'income' || !t.party_name) continue;
     const k = t.owner_id + '\u0000' + t.party_name.trim().toLowerCase();
     const prev = first.get(k);
     const key = t.tx_date + t.created_at;
-    if (!prev || key < prev.key) first.set(k, { owner: t.owner_id, key, name: k });
+    if (!prev || key < prev.key) first.set(k, { owner: global ? '*' : t.owner_id, key, name: k });
   }
   const num = new Map();
   const byOwner = {};
@@ -108,6 +109,17 @@ function buildLabels(txs) {
     else labels.set(t.id, 'العميل ' + num.get(t.owner_id + '\u0000' + t.party_name.trim().toLowerCase()));
   }
   return labels;
+}
+// آخر تحويل مجمّع: مجموع ما حُوّل عن آخر شهر دُفع، وتاريخ آخر تحويل
+function lastPaymentAggregate(pays) {
+  if (!pays.length) return { amount: null, at: null, period: null };
+  const latest = pays.reduce((a, p) => (p.paid_at > a.paid_at ? p : a));
+  const same = pays.filter((p) => p.period === latest.period);
+  return {
+    amount: fromCents(same.reduce((a, p) => a + p.amount_cents, 0)),
+    at: same.reduce((a, p) => (p.paid_at > a ? p.paid_at : a), ''),
+    period: latest.period,
+  };
 }
 async function loadAll(env) {
   const [users, txs, pays, s] = await Promise.all([
@@ -127,9 +139,9 @@ const API = {
     return { user_id: me.id, username: me.username, display_name: me.display_name, role: me.role, share_rate: s.share_rate };
   },
 
-  async summary(env) {
+  async summary(env, me) {
     const { users, txs, pays, s } = await loadAll(env);
-    return users.filter((u) => u.role === 'partner').map((u) => {
+    const rows = users.filter((u) => u.role === 'partner').map((u) => {
       const t = txs.filter((x) => x.owner_id === u.id);
       const inc = t.filter((x) => x.kind === 'income').reduce((a, x) => a + x.amount_cents, 0);
       const exp = t.filter((x) => x.kind === 'expense').reduce((a, x) => a + x.amount_cents, 0);
@@ -147,9 +159,20 @@ const API = {
         tx_count: t.length,
       };
     });
+    if (me.role !== 'investor') return rows;
+    // هناء: أرقام مجمّعة فقط، بدون أسماء أو تفصيل لكل شريك
+    const sum = (f) => Math.round(rows.reduce((a, r) => a + r[f] * 100, 0)) / 100;
+    const last = lastPaymentAggregate(pays);
+    return [{
+      user_id: null, display_name: null,
+      total_income: sum('total_income'), total_expense: sum('total_expense'), net_profit: sum('net_profit'),
+      hana_share: sum('hana_share'), remaining: sum('remaining'), total_paid: sum('total_paid'), outstanding: sum('outstanding'),
+      last_payment_amount: last.amount, last_payment_at: last.at, last_payment_period: last.period,
+      tx_count: rows.reduce((a, r) => a + r.tx_count, 0),
+    }];
   },
 
-  async monthly(env) {
+  async monthly(env, me) {
     const { users, txs, pays, s } = await loadAll(env);
     const map = new Map();
     const get = (o, p) => {
@@ -160,6 +183,23 @@ const API = {
     for (const t of txs) { const r = get(t.owner_id, monthOf(t.tx_date)); if (t.kind === 'income') r.inc += t.amount_cents; else r.exp += t.amount_cents; }
     for (const p of pays) get(p.owner_id, p.period);
     const order = Object.fromEntries(users.map((u) => [u.id, u]));
+    if (me.role === 'investor') {
+      // تجميع حسب الشهر فقط؛ الحصة = مجموع حصة كل شريك محسوبة على حدة
+      const per = new Map();
+      for (const r of map.values()) {
+        if (!order[r.user_id]) continue;
+        const a = per.get(r.period) || { period: r.period, inc: 0, exp: 0, share: 0, paid: null, at: null };
+        a.inc += r.inc; a.exp += r.exp; a.share += shareCents(r.inc - r.exp, s);
+        const p = pays.find((x) => x.owner_id === r.user_id && x.period === r.period);
+        if (p) { a.paid = (a.paid || 0) + p.amount_cents; if (!a.at || p.paid_at > a.at) a.at = p.paid_at; }
+        per.set(r.period, a);
+      }
+      return [...per.values()].sort((a, b) => (a.period < b.period ? 1 : -1)).map((a) => ({
+        user_id: null, display_name: null, period: a.period,
+        income: fromCents(a.inc), expense: fromCents(a.exp), net: fromCents(a.inc - a.exp), share: fromCents(a.share),
+        paid_amount: a.paid == null ? null : fromCents(a.paid), paid_at: a.at,
+      }));
+    }
     return [...map.values()]
       .filter((r) => order[r.user_id])
       .sort((a, b) => (a.period === b.period ? order[a.user_id].sort_order - order[b.user_id].sort_order : a.period < b.period ? 1 : -1))
@@ -177,6 +217,14 @@ const API = {
   // التواريخ والقيم فقط للجميع؛ الاسم الحقيقي يظهر لصاحب العملية وحده
   async timeline(env, me) {
     const { users, txs } = await loadAll(env);
+    if (me.role === 'investor') {
+      // بدون صاحب العملية؛ ترقيم العملاء موحّد عبر الجميع
+      const labels = buildLabels(txs, true);
+      return [...txs].sort(sortTx).map((t) => ({
+        id: t.id, owner_id: null, owner_name: null, kind: t.kind,
+        amount: fromCents(t.amount_cents), tx_date: t.tx_date, label: labels.get(t.id), is_mine: false,
+      }));
+    }
     const labels = buildLabels(txs);
     const names = Object.fromEntries(users.map((u) => [u.id, u.display_name]));
     return [...txs].sort(sortTx).map((t) => ({

@@ -137,41 +137,36 @@
     return `<span class="pill warn">لم يُدفع بعد لهذا الشهر</span>`;
   }
 
-  // ===== لوحة هناء =====
+  // ===== لوحة هناء (أرقام مجمّعة فقط، بدون أسماء) =====
   function hanaView() {
-    const S = state.summary;
-    const tot = (f) => S.reduce((a, r) => a + Number(r[f] || 0), 0);
-    const partnerCards = S.map((p) => `
+    const t = state.summary[0] || {};
+    const cur = state.monthly.find((m) => m.period === curMonth());
+    const lastPay = t.last_payment_amount != null
+      ? `${money(t.last_payment_amount)}<span class="muted" style="font-weight:400;font-size:12px;display:block;text-align:end">${fDateTime(t.last_payment_at)} · عن شهر ${fMonth(t.last_payment_period)}</span>`
+      : '<span class="muted">لا يوجد</span>';
+    return `
+      <div class="section-title"><h1>لوحة التحكم</h1><p class="muted">النتائج المالية الإجمالية — تُحدَّث تلقائياً</p></div>
+      <div class="kpis">
+        ${kpi('إجمالي الإيرادات', money(t.total_income), '', '', 'in')}
+        ${kpi('إجمالي المصروفات', money(t.total_expense), '', '', 'out')}
+        ${kpi('صافي الأرباح', signed(t.net_profit))}
+        ${kpi(`مستحقاتي (${pct(rate())})`, money(t.hana_share), `${pct(rate())} من صافي الأرباح`, 'accent')}
+      </div>
       <div class="card partner-card">
         <div class="card-head">
-          <h2>${esc(p.display_name)}</h2>
-          ${payStatusPill(p)}
+          <h2>المستحقات والتحويلات</h2>
+          ${cur && cur.paid_amount != null
+            ? `<span class="pill good">✓ وصل تحويل عن شهر ${fMonth(curMonth())}</span>`
+            : Number(t.outstanding) > 0 ? '<span class="pill warn">بانتظار تحويل هذا الشهر</span>' : '<span class="pill good">لا مستحقات</span>'}
         </div>
         <div class="rows">
-          <div class="row"><span class="l"><span class="dot in"></span>إجمالي الإيرادات</span><span class="r">${money(p.total_income)}</span></div>
-          <div class="row"><span class="l"><span class="dot out"></span>إجمالي المصروفات</span><span class="r">${money(p.total_expense)}</span></div>
-          <div class="row"><span class="l">صافي الأرباح</span><span class="r">${signed(p.net_profit)}</span></div>
-          <div class="row hl"><span class="l">${shareLbl()}</span><span class="r">${money(p.hana_share)}</span></div>
-          <div class="row"><span class="l">إجمالي ما تم تحويله</span><span class="r">${money(p.total_paid)}</span></div>
-          <div class="row"><span class="l">المتبقي المستحق</span><span class="r ${Number(p.outstanding) > 0 ? 'neg' : 'pos'}">${money(p.outstanding)}</span></div>
-          <div class="row"><span class="l">آخر تحويل</span><span class="r">${p.last_payment_amount != null
-            ? `${money(p.last_payment_amount)}<span class="muted" style="font-weight:400;font-size:12px;display:block;text-align:end">${fDateTime(p.last_payment_at)} · عن شهر ${fMonth(p.last_payment_period)}</span>`
-            : '<span class="muted">لا يوجد</span>'}</span></div>
+          <div class="row hl"><span class="l">إجمالي مستحقاتي</span><span class="r">${money(t.hana_share)}</span></div>
+          <div class="row"><span class="l">إجمالي ما تم تحويله لي</span><span class="r">${money(t.total_paid)}</span></div>
+          <div class="row"><span class="l">المتبقي المستحق لي</span><span class="r ${Number(t.outstanding) > 0 ? 'neg' : 'pos'}">${money(t.outstanding)}</span></div>
+          <div class="row"><span class="l">آخر تحويل</span><span class="r">${lastPay}</span></div>
         </div>
-      </div>`).join('');
-
-    return `
-      <div class="section-title"><h1>لوحة التحكم الموحدة</h1><p class="muted">النتائج المالية لمحمد ووداد — تُحدَّث تلقائياً</p></div>
-      <div class="kpis">
-        ${kpi('إجمالي مستحقاتي من الطرفين', money(tot('hana_share')), `${pct(rate())} من صافي أرباح كل طرف`, 'accent')}
-        ${kpi('إجمالي ما تم تحويله لي', money(tot('total_paid')))}
-        ${kpi('المتبقي المستحق لي', money(tot('outstanding')))}
-        ${kpi('إجمالي الأرباح للطرفين', signed(tot('net_profit')))}
-        ${kpi('إجمالي الإيرادات', money(tot('total_income')), '', '', 'in')}
-        ${kpi('إجمالي المصروفات', money(tot('total_expense')), '', '', 'out')}
       </div>
-      <div class="grid-2">${partnerCards}</div>
-      ${chartCard('صافي الأرباح الشهرية لكل طرف')}
+      ${chartCard('الإيرادات والمصروفات الشهرية')}
       ${monthlyCard(true)}
       ${timelineCard(true)}
     `;
@@ -297,6 +292,7 @@
 
   function monthlyCard(all) {
     const rows = state.monthly.filter((m) => all || m.user_id === state.me.user_id);
+    all = false; // لا عمود للأسماء في أي عرض
     const body = rows.map((m) => `
       <tr>
         <td data-h="الشهر">${fMonth(m.period)}</td>
@@ -322,19 +318,18 @@
   }
 
   function timelineCard(isHana) {
-    const people = [...new Map(state.timeline.map((t) => [t.owner_id, t.owner_name])).entries()];
     let rows = state.timeline;
     if (!isHana) rows = rows.filter((t) => !t.is_mine);
-    if (state.tlFilter !== 'all') rows = rows.filter((t) => t.owner_id === state.tlFilter || t.kind === state.tlFilter);
+    if (state.tlFilter !== 'all') rows = rows.filter((t) => t.kind === state.tlFilter);
     const body = rows.map((t) => `
       <tr>
         <td data-h="التاريخ">${fDate(t.tx_date)}</td>
-        <td data-h="الطرف">${esc(t.owner_name)}</td>
+        ${isHana ? '' : `<td data-h="الطرف">${esc(t.owner_name)}</td>`}
         <td data-h="">${kindPill(t.kind)}</td>
         <td data-h="البيان">${esc(t.label)}</td>
         <td class="amt" data-h="القيمة">${money(t.amount)}</td>
       </tr>`).join('');
-    const opts = [['all', 'الكل'], ...(isHana ? people : []), ['income', 'الإيرادات فقط'], ['expense', 'المصروفات فقط']];
+    const opts = [['all', 'الكل'], ['income', 'الإيرادات فقط'], ['expense', 'المصروفات فقط']];
     return `
       <div class="card">
         <div class="card-head">
@@ -343,8 +338,8 @@
         </div>
         <div class="table-wrap">
           <table class="stack">
-            <thead><tr><th>التاريخ</th><th>الطرف</th><th>النوع</th><th>البيان</th><th>القيمة</th></tr></thead>
-            <tbody>${body || '<tr><td colspan="5" class="empty">لا توجد عمليات</td></tr>'}</tbody>
+            <thead><tr><th>التاريخ</th>${isHana ? '' : '<th>الطرف</th>'}<th>النوع</th><th>البيان</th><th>القيمة</th></tr></thead>
+            <tbody>${body || `<tr><td colspan="${isHana ? 4 : 5}" class="empty">لا توجد عمليات</td></tr>`}</tbody>
           </table>
         </div>
       </div>`;
@@ -366,14 +361,7 @@
     const labels = periods.map(fMonth);
     let datasets;
     const base = { borderRadius: 4, borderSkipped: 'start', maxBarThickness: 28, borderWidth: 0 };
-    if (isHana) {
-      const people = [...new Map(state.summary.map((s) => [s.user_id, s.display_name])).entries()];
-      const colors = [c('--income'), c('--expense')];
-      datasets = people.map(([id, name], i) => ({
-        ...base, label: name, backgroundColor: colors[i % 2],
-        data: periods.map((p) => Number(rows.find((r) => r.user_id === id && r.period === p)?.net || 0)),
-      }));
-    } else {
+    {
       datasets = [
         { ...base, label: 'الإيرادات', backgroundColor: c('--income'), data: periods.map((p) => Number(rows.find((r) => r.period === p)?.income || 0)) },
         { ...base, label: 'المصروفات', backgroundColor: c('--expense'), data: periods.map((p) => Number(rows.find((r) => r.period === p)?.expense || 0)) },
